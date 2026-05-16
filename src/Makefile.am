@@ -16,6 +16,8 @@ libiperf_la_SOURCES     = \
                         iperf.h \
                         iperf_api.c \
                         iperf_api.h \
+                        iperf_influx.c \
+                        iperf_influx.h \
                         iperf_error.c \
                         iperf_auth.h \
                         iperf_auth.c \

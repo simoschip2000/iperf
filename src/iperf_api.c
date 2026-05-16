@@ -47,6 +47,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
@@ -54,6 +55,8 @@
 #include <sched.h>
 #include <setjmp.h>
 #include <math.h>
+#include <time.h>
+#include <stdarg.h>
 
 #if defined(HAVE_CPUSET_SETAFFINITY)
 #include <sys/param.h>
@@ -75,6 +78,7 @@
 #include "net.h"
 #include "iperf.h"
 #include "iperf_api.h"
+#include "iperf_influx.h"
 #include "iperf_tcp.h"
 #include "iperf_time.h"
 #include "iperf_udp.h"
@@ -105,6 +109,8 @@ static int JSON_write(int fd, cJSON *json);
 static void print_interval_results(struct iperf_test *test, struct iperf_stream *sp, cJSON *json_interval_streams);
 static cJSON *JSON_read(int fd, int max_size);
 static int JSONStream_Output(struct iperf_test *test, const char* event_name, cJSON* obj);
+static void InfluxStream_CacheStartTags(struct iperf_test *test);
+static void InfluxStream_OutputInterval(struct iperf_test *test, cJSON *interval);
 
 
 /*************************** Print usage functions ****************************/
@@ -938,6 +944,9 @@ iperf_on_test_start(struct iperf_test *test)
     if (test->json_stream) {
         JSONStream_Output(test, "start", test->json_start);
     }
+    if (test->influx_stream) {
+        InfluxStream_CacheStartTags(test);
+    }
 }
 
 
@@ -1112,6 +1121,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         {"json", no_argument, NULL, 'J'},
         {"json-stream", no_argument, NULL, OPT_JSON_STREAM},
         {"json-stream-full-output", no_argument, NULL, OPT_JSON_STREAM_FULL_OUTPUT},
+        {"influx-stream", no_argument, NULL, OPT_INFLUX_STREAM},
         {"version", no_argument, NULL, 'v'},
         {"server", no_argument, NULL, 's'},
         {"client", required_argument, NULL, 'c'},
@@ -1283,6 +1293,11 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                 break;
             case OPT_JSON_STREAM_FULL_OUTPUT:
                 test->json_stream_full_output = 1;
+                break;
+            case OPT_INFLUX_STREAM:
+                /* Influx line protocol uses the JSON tree internally to gather data. */
+                test->json_output = 1;
+                test->influx_stream = 1;
                 break;
             case 'v':
                 printf("%s (cJSON %s)\n%s\n%s\n", version, cJSON_Version(), get_system_info(),
@@ -3079,12 +3094,159 @@ JSON_read(int fd, int max_size)
 
 /*************************************************************/
 /**
+ * Influx line protocol output helpers.
+ *
+ * When --influx-stream is set, the iperf internal cJSON tree is still
+ * built (json_output is implicitly enabled), but instead of emitting
+ * JSON we emit one InfluxDB line per interval per stream.  The tags
+ * are derived from the "start" event (test/connection metadata, plus
+ * the per-stream "connected" entry matched by socket).  Fields are the
+ * scalar values from the interval stream object, prefixed with
+ * "stream_".  start/end/seconds are skipped (each line carries its own
+ * wall-clock timestamp in nanoseconds).
+ *
+ * The generic line-protocol building blocks live in iperf_influx.[ch].
+ */
+
+/* Cache the comma-prefixed tag suffix derived from the start event. */
+static void
+InfluxStream_CacheStartTags(struct iperf_test *test)
+{
+    if (test->influx_start_tags) {
+        free(test->influx_start_tags);
+        test->influx_start_tags = NULL;
+    }
+    if (!test->json_start)
+        return;
+
+    struct iperf_influx_strbuf sb = {0};
+    iperf_influx_sb_appendf(&sb, ",iperf3_mode=%s", test->role == 'c' ? "client" : "server");
+
+    static const char *const skip[] = {"connected", "timestamp", NULL};
+    static const char *const unprefixed[] = {"test_start", NULL};
+    iperf_influx_append_tags_from_obj(&sb, test->json_start, "", skip, unprefixed);
+
+    test->influx_start_tags = sb.buf;
+}
+
+/* Find the connected[] entry in start whose "socket" matches `sock`. */
+static cJSON *
+InfluxStream_FindConnected(struct iperf_test *test, int sock)
+{
+    if (!test->json_start)
+        return NULL;
+    cJSON *connected = cJSON_GetObjectItemCaseSensitive(test->json_start, "connected");
+    if (!connected || !cJSON_IsArray(connected))
+        return NULL;
+    cJSON *entry;
+    cJSON_ArrayForEach(entry, connected) {
+        cJSON *s = cJSON_GetObjectItemCaseSensitive(entry, "socket");
+        if (s && cJSON_IsNumber(s) && s->valueint == sock)
+            return entry;
+    }
+    return NULL;
+}
+
+/* Emit one influx line per stream from the interval JSON object. */
+static void
+InfluxStream_OutputInterval(struct iperf_test *test, cJSON *interval)
+{
+    if (!interval)
+        return;
+    cJSON *streams = cJSON_GetObjectItemCaseSensitive(interval, "streams");
+    if (!streams || !cJSON_IsArray(streams))
+        return;
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    long long ns = (long long) ts.tv_sec * 1000000000LL + (long long) ts.tv_nsec;
+
+    static const char *const field_skip[] = {"start", "end", "seconds", NULL};
+
+    cJSON *stream;
+    cJSON_ArrayForEach(stream, streams) {
+        struct iperf_influx_strbuf sb = {0};
+        iperf_influx_sb_append(&sb, "iperf3_interval");
+        if (test->influx_start_tags)
+            iperf_influx_sb_append(&sb, test->influx_start_tags);
+
+        cJSON *sock_item = cJSON_GetObjectItemCaseSensitive(stream, "socket");
+        if (sock_item && cJSON_IsNumber(sock_item)) {
+            cJSON *conn = InfluxStream_FindConnected(test, sock_item->valueint);
+            if (conn) {
+                iperf_influx_append_tags_from_obj(&sb, conn, "", NULL, NULL);
+            } else {
+                iperf_influx_sb_appendf(&sb, ",socket=%" PRId64, (int64_t) sock_item->valueint);
+            }
+        }
+
+        iperf_influx_sb_append(&sb, " ");
+        int first_field = 1;
+        cJSON *field;
+        cJSON_ArrayForEach(field, stream) {
+            const char *key = field->string;
+            if (!key)
+                continue;
+            int skip = 0;
+            for (const char *const *k = field_skip; *k; k++) {
+                if (strcmp(key, *k) == 0) { skip = 1; break; }
+            }
+            if (skip)
+                continue;
+            if (cJSON_IsObject(field) || cJSON_IsArray(field))
+                continue;
+
+            char val[512];
+            if (!iperf_influx_format_scalar(val, sizeof(val), field))
+                continue;
+
+            char fullkey[256];
+            snprintf(fullkey, sizeof(fullkey), "stream_%s", key);
+            char ek[512];
+            iperf_influx_escape_tag(ek, sizeof(ek), fullkey);
+
+            if (cJSON_IsString(field)) {
+                /* Quote string fields, escape \ and ". */
+                char ev[1024];
+                size_t j = 0;
+                for (size_t i = 0; val[i] != '\0' && j + 3 < sizeof(ev); i++) {
+                    if (val[i] == '"' || val[i] == '\\')
+                        ev[j++] = '\\';
+                    ev[j++] = val[i];
+                }
+                ev[j] = '\0';
+                iperf_influx_sb_appendf(&sb, "%s%s=\"%s\"", first_field ? "" : ",", ek, ev);
+            } else {
+                iperf_influx_sb_appendf(&sb, "%s%s=%s", first_field ? "" : ",", ek, val);
+            }
+            first_field = 0;
+        }
+
+        if (first_field) {
+            /* No fields -> invalid influx line, skip. */
+            free(sb.buf);
+            continue;
+        }
+
+        iperf_influx_sb_appendf(&sb, " %lld", ns);
+
+        if (pthread_mutex_lock(&(test->print_mutex)) != 0)
+            perror("InfluxStream_OutputInterval: pthread_mutex_lock");
+        fprintf(test->outfile, "%s\n", sb.buf);
+        if (pthread_mutex_unlock(&(test->print_mutex)) != 0)
+            perror("InfluxStream_OutputInterval: pthread_mutex_unlock");
+        iflush(test);
+        free(sb.buf);
+    }
+}
+
+/*************************************************************/
+/**
  * JSONStream_Output - outputs an obj as event without disturbing it
  */
 
 static int
-JSONStream_Output(struct iperf_test * test, const char * event_name, cJSON * obj)
-{
+JSONStream_Output(struct iperf_test * test, const char * event_name, cJSON * obj){
     cJSON *event = cJSON_CreateObject();
     if (!event)
         return -1;
@@ -3453,6 +3615,10 @@ iperf_free_test(struct iperf_test *test)
 	free(test->remote_congestion_used);
     if (test->timestamp_format)
 	free(test->timestamp_format);
+    if (test->influx_start_tags) {
+	free(test->influx_start_tags);
+	test->influx_start_tags = NULL;
+    }
     if (test->omit_timer != NULL)
 	tmr_cancel(test->omit_timer);
     if (test->timer != NULL)
@@ -3897,7 +4063,7 @@ iperf_print_intermediate(struct iperf_test *test)
      * 
      * The user can still opt in for all measurement data via the --json-stream-full-output option.
      */
-    discard_json = test->json_stream == 1 && !test->json_stream_full_output && !(test->role == 's' && test->get_server_output);
+    discard_json = (test->json_stream == 1 || test->influx_stream == 1) && !test->json_stream_full_output && !(test->role == 's' && test->get_server_output);
 
     if (test->json_output) {
         json_interval = cJSON_CreateObject();
@@ -4058,6 +4224,8 @@ iperf_print_intermediate(struct iperf_test *test)
 
     if (test->json_stream)
         JSONStream_Output(test, "interval", json_interval);
+    if (test->influx_stream)
+        InfluxStream_OutputInterval(test, json_interval);
     if (discard_json)
         cJSON_Delete(json_interval);
 }
@@ -5322,6 +5490,11 @@ iperf_json_finish(struct iperf_test *test)
 
             if (!test->json_stream_full_output)
                 print_full_json = 0;
+        }
+        /* --influx-stream suppresses the monolithic JSON output (the
+         * interval events were already emitted as Influx line protocol). */
+        if (test->influx_stream && !test->json_stream_full_output) {
+            print_full_json = 0;
         }
         /* Original --json output, single monolithic object */
         if (print_full_json) {
